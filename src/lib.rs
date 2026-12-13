@@ -3,6 +3,8 @@
 //! HTTP Range header parser.
 //! Inspired by Go's net/http library.
 
+use std::cmp::Ordering;
+
 const PREFIX_LEN: usize = 6;
 
 fn has_bytes_unit(header: &[u8]) -> bool {
@@ -37,45 +39,76 @@ pub struct HttpRange {
     pub length: u64,
 }
 
+enum ParsedPos {
+    Value(u64),
+    Overflow,
+}
+
+fn parse_pos(digits: &[u8]) -> ParsedPos {
+    let mut res = 0u64;
+    for &b in digits {
+        match res
+            .checked_mul(10)
+            .and_then(|v| v.checked_add(u64::from(b - b'0')))
+        {
+            Some(v) => res = v,
+            None => return ParsedPos::Overflow,
+        }
+    }
+    ParsedPos::Value(res)
+}
+
+fn trim_leading_zeros(bytes: &[u8]) -> &[u8] {
+    match bytes.iter().position(|&b| b != b'0') {
+        Some(idx) => &bytes[idx..],
+        None => &[],
+    }
+}
+
+fn cmp_decimal(a: &[u8], b: &[u8]) -> Ordering {
+    let a = trim_leading_zeros(a);
+    let b = trim_leading_zeros(b);
+    a.len().cmp(&b.len()).then_with(|| a.cmp(b))
+}
+
 impl HttpRange {
-    /// Parses Range HTTP header string as per RFC 2616.
+    /// Parses a Range HTTP header string as specified in [RFC 9110 §14.1.1].
     ///
-    /// `header` is HTTP Range header (e.g. `bytes=bytes=0-9`).
+    /// `header` is HTTP Range header (e.g. `bytes=0-9`).
     /// `size` is full size of response (file).
+    ///
+    /// [RFC 9110 §14.1.1]: https://www.rfc-editor.org/rfc/rfc9110.html#section-14.1.1
     pub fn parse(header: &str, size: u64) -> Result<Vec<HttpRange>, HttpRangeParseError> {
         Self::parse_bytes(header.as_bytes(), size)
     }
 
     pub fn parse_bytes(header: &[u8], size: u64) -> Result<Vec<HttpRange>, HttpRangeParseError> {
-        if header.is_empty() {
-            return Ok(Vec::new());
-        }
-
         if !has_bytes_unit(header) {
             return Err(HttpRangeParseError::InvalidRange);
         }
 
-        let mut no_overlap = false;
+        let mut ranges = Vec::new();
+        let mut has_spec = false;
 
-        let ranges: Vec<HttpRange> = header[PREFIX_LEN..]
-            .split(|b| *b == b',')
-            .filter_map(|ra| {
-                let ra = ra.trim();
-                if ra.is_empty() {
-                    return None;
-                }
-                match Self::parse_single_range(ra, size) {
-                    Ok(Some(range)) => Some(Ok(range)),
-                    Ok(None) => {
-                        no_overlap = true;
-                        None
-                    }
-                    Err(e) => Some(Err(e)),
-                }
-            })
-            .collect::<Result<_, _>>()?;
+        for raw in header[PREFIX_LEN..].split(|&b| b == b',') {
+            let raw = raw.trim();
+            if raw.is_empty() {
+                continue;
+            }
 
-        if no_overlap && ranges.is_empty() {
+            has_spec = true;
+
+            if let Some(range) = Self::parse_single_range(raw, size)? {
+                ranges.push(range);
+            }
+        }
+
+        // RFC 9110 §14.1.1: range-set = 1#range-spec requires at least one range-spec.
+        if !has_spec {
+            return Err(HttpRangeParseError::InvalidRange);
+        }
+
+        if ranges.is_empty() {
             return Err(HttpRangeParseError::NoOverlap);
         }
 
@@ -86,79 +119,74 @@ impl HttpRange {
         bytes: &[u8],
         size: u64,
     ) -> Result<Option<HttpRange>, HttpRangeParseError> {
-        let mut start_end_iter = bytes.splitn(2, |b| *b == b'-');
+        let dash = bytes
+            .iter()
+            .position(|&b| b == b'-')
+            .ok_or(HttpRangeParseError::InvalidRange)?;
 
-        let start_str = start_end_iter
-            .next()
-            .ok_or(HttpRangeParseError::InvalidRange)?
-            .trim();
-        let end_str = start_end_iter
-            .next()
-            .ok_or(HttpRangeParseError::InvalidRange)?
-            .trim();
+        let start_bytes = &bytes[..dash];
+        let end_bytes = &bytes[dash + 1..];
 
-        if start_str.is_empty() {
-            // If no start is specified, end specifies the
-            // range start relative to the end of the file,
-            // and we are dealing with <suffix-length>
-            // which has to be a non-negative integer as per
-            // RFC 7233 Section 2.1 "Byte-Ranges".
-            if end_str.is_empty() || end_str[0] == b'-' {
-                return Err(HttpRangeParseError::InvalidRange);
-            }
-
-            let mut length: u64 = end_str
-                .parse_u64()
-                .map_err(|_| HttpRangeParseError::InvalidRange)?;
-
-            if length == 0 {
-                return Ok(None);
-            }
-
-            if length > size {
-                length = size;
-            }
-
-            Ok(Some(HttpRange {
-                start: (size - length),
-                length,
-            }))
-        } else {
-            let start: u64 = start_str
-                .parse_u64()
-                .map_err(|_| HttpRangeParseError::InvalidRange)?;
-
-            if start >= size {
-                return Ok(None);
-            }
-
-            let length = if end_str.is_empty() {
-                // If no end is specified, range extends to end of the file.
-                size - start
-            } else {
-                let mut end: u64 = end_str
-                    .parse_u64()
-                    .map_err(|_| HttpRangeParseError::InvalidRange)?;
-
-                if start > end {
-                    return Err(HttpRangeParseError::InvalidRange);
-                }
-
-                if end >= size {
-                    end = size - 1;
-                }
-
-                end - start + 1
-            };
-
-            Ok(Some(HttpRange { start, length }))
+        if (start_bytes.is_empty() && end_bytes.is_empty())
+            || !start_bytes.iter().all(u8::is_ascii_digit)
+            || !end_bytes.iter().all(u8::is_ascii_digit)
+        {
+            return Err(HttpRangeParseError::InvalidRange);
         }
+
+        // Suffix-range: "-suffix-length"
+        if start_bytes.is_empty() {
+            return match parse_pos(end_bytes) {
+                ParsedPos::Value(0) => Ok(None),
+                ParsedPos::Value(n) => {
+                    let length = n.min(size);
+                    Ok(Some(HttpRange {
+                        start: size - length,
+                        length,
+                    }))
+                }
+                ParsedPos::Overflow => Ok(Some(HttpRange {
+                    start: 0,
+                    length: size,
+                })),
+            };
+        }
+
+        // Open-ended int-range: "first-pos-"
+        if end_bytes.is_empty() {
+            return match parse_pos(start_bytes) {
+                ParsedPos::Value(start) if start < size => Ok(Some(HttpRange {
+                    start,
+                    length: size - start,
+                })),
+                ParsedPos::Value(_) | ParsedPos::Overflow => Ok(None),
+            };
+        }
+
+        // Bounded int-range: "first-pos-last-pos"
+        if cmp_decimal(start_bytes, end_bytes) == Ordering::Greater {
+            return Err(HttpRangeParseError::InvalidRange);
+        }
+
+        let start = match parse_pos(start_bytes) {
+            ParsedPos::Value(start) if start < size => start,
+            ParsedPos::Value(_) | ParsedPos::Overflow => return Ok(None),
+        };
+
+        let end = match parse_pos(end_bytes) {
+            ParsedPos::Value(end) => end.min(size - 1),
+            ParsedPos::Overflow => size - 1,
+        };
+
+        Ok(Some(HttpRange {
+            start,
+            length: end - start + 1,
+        }))
     }
 }
 
 trait SliceExt {
     fn trim(&self) -> &Self;
-    fn parse_u64(&self) -> Result<u64, ()>;
 }
 
 impl SliceExt for [u8] {
@@ -180,26 +208,6 @@ impl SliceExt for [u8] {
         } else {
             &[]
         }
-    }
-
-    fn parse_u64(&self) -> Result<u64, ()> {
-        if self.is_empty() {
-            return Err(());
-        }
-        let mut res = 0u64;
-        for b in self {
-            if *b >= b'0' && *b <= b'9' {
-                res = res
-                    .checked_mul(10)
-                    .ok_or(())?
-                    .checked_add((b - b'0') as u64)
-                    .ok_or(())?;
-            } else {
-                return Err(());
-            }
-        }
-
-        Ok(res)
     }
 }
 
@@ -430,9 +438,9 @@ mod tests {
                     },
                 ],
             ),
-            // Match Apache laxity:
+            // Allow whitespace and empty elements in the range list.
             T(
-                "bytes=   1 -2   ,  4- 5, 7 - 8 , ,,",
+                "bytes=   1-2   ,  4-5, 7-8 , ,,",
                 11,
                 vec![
                     HttpRange {
@@ -521,7 +529,10 @@ mod tests {
             T(
                 "bytes=0-99999999999999999999999999999999999999999999",
                 10,
-                vec![],
+                vec![HttpRange {
+                    start: 0,
+                    length: 10,
+                }],
             ),
             T(
                 "Bytes=2-4",
@@ -556,50 +567,198 @@ mod tests {
 
             let res = HttpRange::parse(header, size);
 
-            if res.is_err() {
+            if let Err(err) = res {
                 if expected.is_empty() {
                     continue;
                 } else {
-                    assert!(
-                        false,
-                        "parse({}, {}) returned error {:?}",
-                        header,
-                        size,
-                        res.unwrap_err()
-                    );
+                    panic!("parse({}, {}) returned error {:?}", header, size, err);
                 }
             }
 
             let got = res.unwrap();
 
             if got.len() != expected.len() {
-                assert!(
-                    false,
+                panic!(
                     "len(parseRange({}, {})) = {}, want {}",
                     header,
                     size,
                     got.len(),
                     expected.len()
                 );
-                continue;
             }
 
             for i in 0..expected.len() {
                 if got[i].start != expected[i].start {
-                    assert!(
-                        false,
+                    panic!(
                         "parseRange({}, {})[{}].start = {}, want {}",
                         header, size, i, got[i].start, expected[i].start
-                    )
+                    );
                 }
                 if got[i].length != expected[i].length {
-                    assert!(
-                        false,
+                    panic!(
                         "parseRange({}, {})[{}].length = {}, want {}",
                         header, size, i, got[i].length, expected[i].length
-                    )
+                    );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn test_parse_rejects_malformed_positions() {
+        for header in [
+            "bytes=+0-+1",
+            "bytes=+0-1",
+            "bytes=0-+1",
+            "bytes=+0-",
+            "bytes=-+1",
+            "bytes=0 - 1",
+            "bytes=0 -1",
+            "bytes=0- 1",
+            "bytes=0 -",
+            "bytes=- 1",
+            "bytes=-\t1",
+            "bytes=0\t-\t1",
+            "bytes=0-1, +2-3",
+            "bytes=0-1, 2 -3",
+            "bytes=20 -30, 0-1",
+            "bytes=20-+30, 0-1",
+            "bytes=20--30, 0-1",
+            "bytes=\u{a0}0-1",
+            "bytes=0-\u{a0}1",
+            "bytes=\u{660}-\u{661}",
+        ] {
+            let err = HttpRange::parse(header, 10).unwrap_err();
+            assert!(
+                matches!(err, HttpRangeParseError::InvalidRange),
+                "Range {:?} should fail with InvalidRange",
+                header
+            );
+        }
+
+        let err = HttpRange::parse_bytes(b"bytes=0-1,\xff", 10).unwrap_err();
+        assert!(matches!(err, HttpRangeParseError::InvalidRange));
+    }
+
+    #[test]
+    fn test_parse_large_decimal_numerals() {
+        let huge = "99999999999999999999999999999";
+        let z50 = "0".repeat(50);
+
+        // Large last-pos clamps to size - 1.
+        let ranges = HttpRange::parse(&format!("bytes=0-{huge}"), 10).unwrap();
+        assert_eq!(ranges.len(), 1);
+        assert_eq!((ranges[0].start, ranges[0].length), (0, 10));
+
+        // Large suffix-length clamps to size.
+        let ranges = HttpRange::parse(&format!("bytes=-{huge}"), 10).unwrap();
+        assert_eq!(ranges.len(), 1);
+        assert_eq!((ranges[0].start, ranges[0].length), (0, 10));
+
+        // Large first-pos is unsatisfiable (skipped when another valid range exists).
+        let ranges = HttpRange::parse(&format!("bytes={huge}-,0-5"), 10).unwrap();
+        assert_eq!(ranges.len(), 1);
+        assert_eq!((ranges[0].start, ranges[0].length), (0, 6));
+
+        // Valid large bounded range beyond file is skipped; subsequent valid range is served.
+        let ranges = HttpRange::parse(
+            &format!("bytes=999999999999999999998-{z50}999999999999999999999,0-5"),
+            10,
+        )
+        .unwrap();
+        assert_eq!(ranges.len(), 1);
+        assert_eq!((ranges[0].start, ranges[0].length), (0, 6));
+
+        // Reversed large int-range is still invalid syntax (first-pos > last-pos).
+        let err = HttpRange::parse(
+            &format!("bytes={z50}999999999999999999999-999999999999999999998"),
+            10,
+        )
+        .unwrap_err();
+        assert!(matches!(err, HttpRangeParseError::InvalidRange));
+
+        // Equal and standalone large ranges return NoOverlap (not InvalidRange).
+        for header in [format!("bytes={huge}-"), format!("bytes={huge}-{huge}")] {
+            let err = HttpRange::parse(&header, 10).unwrap_err();
+            assert!(matches!(err, HttpRangeParseError::NoOverlap));
+        }
+
+        // Boundaries near u64::MAX do not overflow end - start + 1.
+        let ranges = HttpRange::parse(&format!("bytes=0-{}", u64::MAX - 1), u64::MAX).unwrap();
+        assert_eq!((ranges[0].start, ranges[0].length), (0, u64::MAX));
+
+        let ranges =
+            HttpRange::parse(&format!("bytes={}-{}", u64::MAX - 1, u64::MAX), u64::MAX).unwrap();
+        assert_eq!((ranges[0].start, ranges[0].length), (u64::MAX - 1, 1));
+
+        let err =
+            HttpRange::parse(&format!("bytes={}-{}", u64::MAX, u64::MAX), u64::MAX).unwrap_err();
+        assert!(matches!(err, HttpRangeParseError::NoOverlap));
+    }
+
+    #[test]
+    fn test_parse_rejects_empty_range_set() {
+        for header in ["", "bytes=", "bytes=   ", "bytes= , , "] {
+            let err = HttpRange::parse(header, 10).unwrap_err();
+            assert!(
+                matches!(err, HttpRangeParseError::InvalidRange),
+                "Range {:?} should fail with InvalidRange",
+                header
+            );
+        }
+    }
+
+    #[test]
+    fn test_parse_rfc_syntax_and_error_kinds() {
+        let z50 = "0".repeat(50);
+
+        // Case-insensitive unit and leading zeros.
+        let ranges = HttpRange::parse(&format!("ByTeS={z50}0-{z50}5"), 10).unwrap();
+        assert_eq!((ranges[0].start, ranges[0].length), (0, 6));
+
+        let ranges = HttpRange::parse(&format!("bytes=-{z50}3"), 10).unwrap();
+        assert_eq!((ranges[0].start, ranges[0].length), (7, 3));
+
+        // Zero suffix is unsatisfiable (skipped when paired with valid range; NoOverlap alone).
+        let ranges = HttpRange::parse("bytes=-000,0-1", 10).unwrap();
+        assert_eq!(ranges.len(), 1);
+        assert_eq!((ranges[0].start, ranges[0].length), (0, 2));
+
+        for header in [
+            "bytes=-0".to_owned(),
+            format!("bytes=-{z50}0"),
+            "bytes=10-".to_owned(),
+            "bytes=10-15".to_owned(),
+        ] {
+            let err = HttpRange::parse(&header, 10).unwrap_err();
+            assert!(
+                matches!(err, HttpRangeParseError::NoOverlap),
+                "Range {:?} should fail with NoOverlap",
+                header
+            );
+        }
+
+        // Invalid syntax anywhere in the list poisons the whole header with InvalidRange.
+        for header in [
+            "items=0-1",
+            " bytes=0-1",
+            "bytes =0-1",
+            "bytes=-",
+            "bytes=005-002",
+            "bytes=20-10, 0-1",
+            "bytes=0-1, bytes=2-3",
+            "bytes=0-1\r",
+            "bytes=0-1\n",
+            "bytes=0-1\0",
+            "bytes=0-1\x0b",
+            "bytes=0-1\x0c",
+        ] {
+            let err = HttpRange::parse(header, 10).unwrap_err();
+            assert!(
+                matches!(err, HttpRangeParseError::InvalidRange),
+                "Range {:?} should fail with InvalidRange",
+                header
+            );
         }
     }
 }
