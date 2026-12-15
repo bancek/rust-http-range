@@ -189,6 +189,7 @@ impl ParseOptions {
         let mut has_spec = false;
 
         for raw in header[PREFIX_LEN..].split(|&b| b == b',') {
+            // OWS is valid around `,` (RFC 9110 §5.6.1.2) and after `=` (RFC 9110 §14.1.2, Errata 7306).
             let raw = raw.trim();
             if raw.is_empty() {
                 continue;
