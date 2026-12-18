@@ -1,7 +1,26 @@
 //! # http-range
 //!
-//! HTTP Range header parser.
-//! Inspired by Go's net/http library.
+//! HTTP `Range` header parser.
+//!
+//! [`HttpRange::parse`] and [`HttpRange::parse_bytes`] use the
+//! [`ParseOptions::lax`] profile, which matches Go's net/http behavior. For
+//! strict [RFC 9110] parsing with a default limit of 200 ranges, use
+//! [`ParseOptions::strict`].
+//!
+//! An empty result means no range should be served; the caller should send the
+//! full representation.
+//!
+//! ```
+//! use http_range::{HttpRange, ParseOptions};
+//!
+//! // Go-compatible parsing.
+//! assert_eq!(HttpRange::parse("bytes=0-8", 10).unwrap().len(), 1);
+//!
+//! // Strict RFC 9110 parsing with a default limit of 200 ranges.
+//! assert_eq!(ParseOptions::strict().parse("bytes=0-8", 10).unwrap().len(), 1);
+//! ```
+//!
+//! [RFC 9110]: https://www.rfc-editor.org/rfc/rfc9110.html#section-14
 
 use std::cmp::Ordering;
 
@@ -21,21 +40,22 @@ fn has_bytes_unit(header: &[u8]) -> bool {
         & (unit[5] == b'=')
 }
 
-/// Range parsing error
+/// Range parsing error.
 #[derive(Debug)]
 pub enum HttpRangeParseError {
-    /// Returned if range is invalid.
+    /// Returned if the header is not a valid `bytes` range specifier.
     InvalidRange,
-    /// Returned if first-byte-pos of all of the byte-range-spec
-    /// values is greater than the content size.
-    /// See https://github.com/golang/go/commit/aa9b3d7
+    /// Returned if the header is valid but none of the ranges are satisfiable
+    /// for the given content size (RFC 9110 §14.1.2).
     NoOverlap,
 }
 
 /// HTTP Range header representation.
 #[derive(Debug, Clone, Copy)]
 pub struct HttpRange {
+    /// Byte offset of the first byte in the range.
     pub start: u64,
+    /// Number of bytes in the range.
     pub length: u64,
 }
 
@@ -79,7 +99,7 @@ fn cmp_decimal(a: &[u8], b: &[u8]) -> Ordering {
 ///   syntax validation, overflow clamping, and a default range count limit of
 ///   `Some(200)` to mitigate range-flood DoS headers. Recommended for new code
 ///   and untrusted inputs.
-/// - [`ParseOptions::lax`]: Legacy / Go-compatible behavior matching
+/// - [`ParseOptions::lax`]: Go-compatible behavior matching
 ///   [`HttpRange::parse`] (allows empty headers/range-sets, allows whitespace
 ///   around `-`, rejects `> u64::MAX` numerals as `InvalidRange`, skips
 ///   end validation when `first-pos >= size`, and imposes no range count limit).
@@ -96,17 +116,17 @@ pub struct ParseOptions {
 }
 
 impl ParseOptions {
-    /// Creates options matching the legacy / Go-compatible behavior used by
-    /// [`HttpRange::parse`]:
+    /// Creates options matching Go's net/http behavior, which is what
+    /// [`HttpRange::parse`] uses:
     ///
-    /// - `allow_empty`: `true` — returns `Ok(vec![])` for `""`, `"bytes="`, and
+    /// - `allow_empty`: `true`: returns `Ok(vec![])` for `""`, `"bytes="`, and
     ///   `"bytes= , , "`.
-    /// - `allow_whitespace_around_dash`: `true` — trims `' '` / `'\t'` around `-`.
-    /// - `clamp_overflow`: `false` — returns `Err(InvalidRange)` for decimal
+    /// - `allow_whitespace_around_dash`: `true`: trims `' '` / `'\t'` around `-`.
+    /// - `clamp_overflow`: `false`: returns `Err(InvalidRange)` for decimal
     ///   numerals exceeding `u64::MAX`.
-    /// - `validate_out_of_bounds_end`: `false` — skips `last-pos` validation and
+    /// - `validate_out_of_bounds_end`: `false`: skips `last-pos` validation and
     ///   `first-pos <= last-pos` when `first-pos >= size`.
-    /// - `max_ranges`: `None` — no limit on the number of non-empty range-specs.
+    /// - `max_ranges`: `None`: no limit on the number of non-empty range-specs.
     ///
     /// For RFC 9110 compliance and a default range limit, use
     /// [`ParseOptions::strict`].
@@ -123,17 +143,17 @@ impl ParseOptions {
 
     /// Creates options for strict [RFC 9110 §14.1.1] and [RFC 9110 §14.1.2] parsing:
     ///
-    /// - `allow_empty`: `false` — rejects empty headers and empty range-sets
+    /// - `allow_empty`: `false`: rejects empty headers and empty range-sets
     ///   (`""`, `"bytes="`, `"bytes= , , "`).
-    /// - `allow_whitespace_around_dash`: `false` — rejects whitespace around `-`
+    /// - `allow_whitespace_around_dash`: `false`: rejects whitespace around `-`
     ///   inside a range-spec (`"bytes=0 - 1"`, `"bytes=- 1"`).
-    /// - `clamp_overflow`: `true` — handles decimal numerals larger than `u64::MAX`
+    /// - `clamp_overflow`: `true`: handles decimal numerals larger than `u64::MAX`
     ///   without failing with `InvalidRange`: overflowing `last-pos` /
     ///   `suffix-length` clamps to the resource bounds, while an overflowing
     ///   `first-pos` is skipped as unsatisfiable.
-    /// - `validate_out_of_bounds_end`: `true` — validates `last-pos` syntax and
+    /// - `validate_out_of_bounds_end`: `true`: validates `last-pos` syntax and
     ///   `first-pos <= last-pos` even when `first-pos >= size`.
-    /// - `max_ranges`: `Some(200)` — ignores headers with more than 200 non-empty
+    /// - `max_ranges`: `Some(200)`: ignores headers with more than 200 non-empty
     ///   range-specs by returning `Ok(vec![])`.
     ///
     /// [RFC 9110 §14.1.1]: https://www.rfc-editor.org/rfc/rfc9110.html#section-14.1.1
@@ -202,6 +222,11 @@ impl ParseOptions {
     /// limit. If more than `max` non-empty range-specs are present, parsing stops
     /// immediately and returns `Ok(vec![])` (the header is ignored) rather than
     /// returning an error. Set to `None` to disable the limit.
+    ///
+    /// The limit is checked before each range-spec is parsed, so an oversized
+    /// header is ignored even when it also contains malformed elements.
+    /// `Some(0)` therefore ignores any header with at least one non-empty
+    /// range-spec.
     ///
     /// Default: `None` in [`ParseOptions::lax`], `Some(200)` in [`ParseOptions::strict`].
     #[must_use]
@@ -391,23 +416,25 @@ impl ParseOptions {
 }
 
 impl HttpRange {
-    /// Parses a `Range` HTTP header string using legacy/Go-compatible behavior
-    /// ([`ParseOptions::lax`]).
+    /// Parses a `Range` HTTP header string with the [`ParseOptions::lax`]
+    /// profile, which matches Go's net/http behavior.
     ///
     /// `header` is the HTTP `Range` header value (e.g. `"bytes=0-9"`).
     /// `size` is the full size of the response (file).
     ///
-    /// For strict RFC 9110 parsing and a default range count limit, use
-    /// [`ParseOptions::strict`].
+    /// **Note:** [`ParseOptions::strict`] is the better choice for new code and
+    /// untrusted input. It validates per RFC 9110 and limits a header to
+    /// 200 ranges.
     pub fn parse(header: &str, size: u64) -> Result<Vec<HttpRange>, HttpRangeParseError> {
         ParseOptions::lax().parse(header, size)
     }
 
-    /// Parses a raw `Range` HTTP header byte slice using legacy/Go-compatible
-    /// behavior ([`ParseOptions::lax`]).
+    /// Parses a raw `Range` HTTP header byte slice with the
+    /// [`ParseOptions::lax`] profile, which matches Go's net/http behavior.
     ///
-    /// For strict RFC 9110 parsing and a default range count limit, use
-    /// [`ParseOptions::strict`].
+    /// **Note:** [`ParseOptions::strict`] is the better choice for new code and
+    /// untrusted input. It validates per RFC 9110 and limits a header to
+    /// 200 ranges.
     pub fn parse_bytes(header: &[u8], size: u64) -> Result<Vec<HttpRange>, HttpRangeParseError> {
         ParseOptions::lax().parse_bytes(header, size)
     }
