@@ -51,6 +51,11 @@ pub enum HttpRangeParseError {
 }
 
 /// HTTP Range header representation.
+///
+/// The range covers bytes `start..start + length`. HTTP `Range` and
+/// `Content-Range` headers address the last byte inclusively, so use
+/// [`HttpRange::end_inclusive`] for those headers and
+/// [`HttpRange::end_exclusive`] for Rust slices.
 #[derive(Debug, Clone, Copy)]
 pub struct HttpRange {
     /// Byte offset of the first byte in the range.
@@ -427,15 +432,27 @@ impl HttpRange {
     /// assert_eq!(range.length, 4);
     /// assert_eq!(range.end_inclusive(), Some(5));
     /// assert_eq!(range.end_exclusive(), Some(6));
+    /// assert_eq!(
+    ///     format!(
+    ///         "bytes {}-{}/10",
+    ///         range.start,
+    ///         range.end_inclusive().unwrap()
+    ///     ),
+    ///     "bytes 2-5/10"
+    /// );
     /// ```
-    pub fn end_inclusive(&self) -> Option<u64> {
-        self.start.checked_add(self.length.checked_sub(1)?)
+    pub const fn end_inclusive(&self) -> Option<u64> {
+        if self.length == 0 {
+            None
+        } else {
+            self.start.checked_add(self.length - 1)
+        }
     }
 
     /// Offset just past the last byte, suitable for a Rust `start..end` range.
     ///
     /// Returns `start` for an empty range and `None` if the sum exceeds `u64::MAX`.
-    pub fn end_exclusive(&self) -> Option<u64> {
+    pub const fn end_exclusive(&self) -> Option<u64> {
         self.start.checked_add(self.length)
     }
 
