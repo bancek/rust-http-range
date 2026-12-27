@@ -416,6 +416,29 @@ impl ParseOptions {
 }
 
 impl HttpRange {
+    /// Offset of the last byte, as used in HTTP `Range` and `Content-Range`.
+    ///
+    /// Returns `None` for an empty range or if the last offset exceeds `u64::MAX`.
+    ///
+    /// ```
+    /// use http_range::HttpRange;
+    ///
+    /// let range = HttpRange::parse("bytes=2-5", 10).unwrap()[0];
+    /// assert_eq!(range.length, 4);
+    /// assert_eq!(range.end_inclusive(), Some(5));
+    /// assert_eq!(range.end_exclusive(), Some(6));
+    /// ```
+    pub fn end_inclusive(&self) -> Option<u64> {
+        self.start.checked_add(self.length.checked_sub(1)?)
+    }
+
+    /// Offset just past the last byte, suitable for a Rust `start..end` range.
+    ///
+    /// Returns `start` for an empty range and `None` if the sum exceeds `u64::MAX`.
+    pub fn end_exclusive(&self) -> Option<u64> {
+        self.start.checked_add(self.length)
+    }
+
     /// Parses a `Range` HTTP header string with the [`ParseOptions::lax`]
     /// profile, which matches Go's net/http behavior.
     ///
@@ -471,6 +494,39 @@ mod tests {
     use super::*;
 
     struct T(&'static str, u64, Vec<HttpRange>);
+
+    #[test]
+    fn range_endpoints() {
+        for (header, start, last) in [
+            ("bytes=0-0", 0, 0),
+            ("bytes=2-5", 2, 5),
+            ("bytes=8-", 8, 9),
+            ("bytes=-3", 7, 9),
+            ("bytes=7-99", 7, 9),
+        ] {
+            let range = HttpRange::parse(header, 10).unwrap()[0];
+            assert_eq!(range.start, start);
+            assert_eq!(range.end_inclusive(), Some(last));
+            assert_eq!(range.end_exclusive(), Some(last + 1));
+        }
+    }
+
+    #[test]
+    fn empty_and_overflowing_endpoints() {
+        let empty = HttpRange::parse("bytes=-1", 0).unwrap()[0];
+        assert_eq!(empty.end_inclusive(), None);
+        assert_eq!(empty.end_exclusive(), Some(0));
+
+        let last = HttpRange {
+            start: u64::MAX,
+            length: 1,
+        };
+        assert_eq!(last.end_inclusive(), Some(u64::MAX));
+        assert_eq!(last.end_exclusive(), None);
+        let overflow = HttpRange { length: 2, ..last };
+        assert_eq!(overflow.end_inclusive(), None);
+        assert_eq!(overflow.end_exclusive(), None);
+    }
 
     #[test]
     fn test_parse() {
